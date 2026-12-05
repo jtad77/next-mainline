@@ -51,15 +51,42 @@ jobs:
           fi
 
           cd "$RUNNER_TEMP/linux-src"
-          for p in "$PATCH_DIR"/mainline-*.patch; do
-            [ -e "$p" ] || continue
-            base="$(basename "$p")"
-            case "$base" in
-              *wip*|*experiment*|*debug*)
-                echo "Skipping optional/experimental patch: $base"
-                continue
-                ;;
-            esac
+
+          ORDERED_PATCHES=(
+            "mainline-mm-vma-mmap-error-unlink.patch"
+            "mainline-mt6359-rtc-year-1968.patch"
+            "mainline-mt8189-gpu.patch"
+            "mainline-mt8189-gpu-ref-mux-mainpll.patch"
+            "mainline-panfrost-mt8189-suspend.patch"
+            "mainline-mt8189-display.patch"
+            "mainline-mt8189-smi-bus-sel.patch"
+            "mainline-mt8189-rdma-golden.patch"
+            "mainline-mtk-crtc-route-priv.patch"
+            "mainline-mt8189-hdmi.patch"
+            "mainline-it61620-audio-s24.patch"
+            "mainline-it61620-eld.patch"
+            "mainline-mt8189-hdmi-audio-be-s24.patch"
+            "mainline-mt8189-usbc-dp.patch"
+            "mainline-mt8189-dp-review-fixes.patch"
+            "mainline-mt8189-thermal.patch"
+            "mainline-mt8189-audio.patch"
+            "mainline-mt8189-vcodec.patch"
+            "mainline-mt8189-vdec-working.patch"
+            "mainline-mt8189-vdec-gce-fixes.patch"
+            "mainline-mt8189-venc.patch"
+            "mainline-venc-visible-size.patch"
+            "mainline-mt8189-suspend.patch"
+            "mainline-mtk-wdt-arm-at-boot.patch"
+            "mainline-mtk-wdt-stop-in-sleep.patch"
+            "mainline-pcie-gen3-chromeos-init.patch"
+          )
+
+          for base in "${ORDERED_PATCHES[@]}"; do
+            p="$PATCH_DIR/$base"
+            if [ ! -f "$p" ]; then
+              echo "Patch not found, skipping: $base"
+              continue
+            fi
             echo "=== Applying $base ==="
             git apply --check "$p"
             git apply "$p"
@@ -148,5 +175,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: quigon-kernel-${{ inputs.dtb_name }}
-          path: ${{ runner.temp }}/quigon-kernel-*.tar.gz
+          path: /home/runner/work/_temp/quigon-kernel-*.tar.gz
           if-no-files-found: error
