@@ -1,0 +1,94 @@
+name: Build MediaTek MT8189 Kernel Artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "Git URL исходников ядра"
+        required: true
+        default: "https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git"
+      kernel_ref:
+        description: "Ветка, тег или коммит"
+        required: true
+        default: "master"
+      dtb_name:
+        description: "Имя DTB внутри arch/arm64/boot/dts/mediatek/ (без .dtb)"
+        required: true
+        default: "mt8189-quigon-all"
+      local_version:
+        description: "Суффикс версии ядра (LOCALVERSION)"
+        required: true
+        default: "-quigon-panfrost"
+
+jobs:
+  build-kernel:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout workflow repo (содержит mainline-config.sh)
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Install build dependencies & aarch64 cross-toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison flex libssl-dev libelf-dev make gcc \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            xz-utils zstd lz4 cpio kmod rsync tar
+
+      - name: Clone kernel sources
+        run: |
+          git clone --depth=1 --branch "${{ inputs.kernel_ref }}" "${{ inputs.kernel_repo }}" "$RUNNER_TEMP/linux-src"
+
+      - name: Configure kernel via mainline-config.sh
+        run: |
+          mkdir -p "$RUNNER_TEMP/build" "$RUNNER_TEMP/initramfs"
+          chmod +x repo/scripts/mainline-config.sh
+          repo/scripts/mainline-config.sh \
+            "$RUNNER_TEMP/linux-src" \
+            "$RUNNER_TEMP/build" \
+            "$RUNNER_TEMP/initramfs" \
+            CROSS_COMPILE=aarch64-linux-gnu-
+
+          # Применяем LOCALVERSION как в mainline-default.sh
+          "$RUNNER_TEMP/linux-src/scripts/config" \
+            --file "$RUNNER_TEMP/build/.config" \
+            --set-str LOCALVERSION "${{ inputs.local_version }}" \
+            -d LOCALVERSION_AUTO
+          make -C "$RUNNER_TEMP/linux-src" -s ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O="$RUNNER_TEMP/build" olddefconfig
+
+      - name: Build Image, modules and DTB
+        run: |
+          MAKE_ARGS=(
+            -s
+            ARCH=arm64
+            CROSS_COMPILE=aarch64-linux-gnu-
+            O="$RUNNER_TEMP/build"
+            -C "$RUNNER_TEMP/linux-src"
+            "LOCALVERSION=${{ inputs.local_version }}"
+          )
+          make "${MAKE_ARGS[@]}" -j"$(nproc)" Image modules "mediatek/${{ inputs.dtb_name }}.dtb"
+
+          rm -rf "$RUNNER_TEMP/out"
+          mkdir -p "$RUNNER_TEMP/out/boot"
+          cp "$RUNNER_TEMP/build/arch/arm64/boot/Image" "$RUNNER_TEMP/out/boot/"
+          cp "$RUNNER_TEMP/build/arch/arm64/boot/dts/mediatek/${{ inputs.dtb_name }}.dtb" "$RUNNER_TEMP/out/boot/"
+          cp "$RUNNER_TEMP/build/.config" "$RUNNER_TEMP/out/kernel.config"
+
+          make "${MAKE_ARGS[@]}" modules_install \
+            INSTALL_MOD_PATH="$RUNNER_TEMP/out/modroot" \
+            INSTALL_MOD_STRIP=1
+
+          # Убираем битые симлинки build/source, как в mainline-default.sh
+          rm -rf "$RUNNER_TEMP/out/modroot/lib/modules/"*/build \
+                 "$RUNNER_TEMP/out/modroot/lib/modules/"*/source
+
+          tar -C "$RUNNER_TEMP/out" -czf "$RUNNER_TEMP/quigon-kernel-${{ inputs.dtb_name }}.tar.gz" .
+
+      - name: Upload kernel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: quigon-kernel-${{ inputs.dtb_name }}
+          path: ${{ runner.temp }}/quigon-kernel-*.tar.gz
+          if-no-files-found: error
