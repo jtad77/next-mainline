@@ -49,6 +49,9 @@ jobs:
           if [ -d "$DTS_SRC" ]; then
             cp -v "$DTS_SRC"/mt8189-quigon*.dts "$DTS_SRC"/mt8189-quigon*.dtsi "$DTS_SRC"/mt8189-pinfunc.h "$DTS_DST/" 2>/dev/null || \
             cp -v "$DTS_SRC"/* "$DTS_DST/"
+            if ! grep -q "${{ inputs.dtb_name }}.dtb" "$DTS_DST/Makefile"; then
+              echo "dtb-\$(CONFIG_ARCH_MEDIATEK) += ${{ inputs.dtb_name }}.dtb" >> "$DTS_DST/Makefile"
+            fi
           fi
 
       - name: Configure kernel via mainline-config.sh
@@ -106,18 +109,4 @@ jobs:
           cp "$DTB_OUT" "$RUNNER_TEMP/out/boot/"
           cp "$RUNNER_TEMP/build/.config" "$RUNNER_TEMP/out/kernel.config"
 
-          make "${MAKE_ARGS[@]}" modules_install \
-            INSTALL_MOD_PATH="$RUNNER_TEMP/out/modroot" \
-            INSTALL_MOD_STRIP=1
-
-          rm -rf "$RUNNER_TEMP/out/modroot/lib/modules/"*/build \
-                 "$RUNNER_TEMP/out/modroot/lib/modules/"*/source
-
-          tar -C "$RUNNER_TEMP/out" -czf "$RUNNER_TEMP/quigon-kernel-${{ inputs.dtb_name }}.tar.gz" .
-
-      - name: Upload kernel artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: quigon-kernel-${{ inputs.dtb_name }}
-          path: ${{ runner.temp }}/quigon-kernel-*.tar.gz
-          if-no-files-found: error
+          make "${MAKE_ARGS
