@@ -14,7 +14,7 @@ on:
       dtb_name:
         description: "Имя DTB без .dtb (например, mt8189-quigon-all или mt8189-quigon)"
         required: true
-        default: "mt8189-quigon-all"
+        default: "mt8189-quigon"
       local_version:
         description: "Суффикс версии ядра (LOCALVERSION)"
         required: true
