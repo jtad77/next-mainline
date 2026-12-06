@@ -1,0 +1,49 @@
+name: Pack ChromeOS Kernel Partition
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'boot-assets/quigon.itb'
+      - 'boot-assets/cmdline.txt'
+      - '.github/workflows/pack-kpart.yml'
+
+jobs:
+  pack-kpart:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install vboot tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y vboot-utils
+
+      - name: Verify input files and devkeys
+        run: |
+          ls -lh boot-assets/quigon.itb boot-assets/cmdline.txt
+          ls -la /usr/share/vboot/devkeys/kernel.keyblock /usr/share/vboot/devkeys/kernel_data_key.vbprivk
+
+      - name: Pack and verify kernel partition (.kpart)
+        run: |
+          futility vbutil_kernel --pack new-kernel.kpart \
+            --keyblock /usr/share/vboot/devkeys/kernel.keyblock \
+            --signprivate /usr/share/vboot/devkeys/kernel_data_key.vbprivk \
+            --version 1 \
+            --vmlinuz boot-assets/quigon.itb \
+            --bootloader boot-assets/cmdline.txt \
+            --config boot-assets/cmdline.txt \
+            --arch arm
+
+          vbutil_kernel --verify new-kernel.kpart
+          ls -lh new-kernel.kpart
+          sha256sum new-kernel.kpart > new-kernel.kpart.sha256
+
+      - name: Upload .kpart artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: quigon-kernel-kpart
+          path: |
+            new-kernel.kpart
+            new-kernel.kpart.sha256
