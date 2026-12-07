@@ -1,0 +1,79 @@
+name: Build Signed Quigon Kernel Partition
+
+on:
+  workflow_dispatch:
+    inputs:
+      itb_path:
+        description: "Path to uncompressed FIT image (.itb)"
+        required: true
+        default: "quigon-none.itb"
+      cmdline_path:
+        description: "Path to kernel command line file"
+        required: true
+        default: "cmdline.txt"
+      version:
+        description: "vboot kernel version"
+        required: true
+        default: "1"
+
+jobs:
+  build-kpart:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install vboot-utils and dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends vboot-kernel-utils curl ca-certificates
+
+      - name: Verify input files exist
+        run: |
+          test -s "${{ inputs.itb_path }}"
+          test -s "${{ inputs.cmdline_path }}"
+          ls -lh "${{ inputs.itb_path }}" "${{ inputs.cmdline_path }}"
+
+      - name: Fetch standard vboot devkeys
+        run: |
+          mkdir -p /tmp/devkeys
+          curl -fsSL "https://raw.githubusercontent.com/chromium/chromiumos-platform-vboot/main/tests/devkeys/kernel.keyblock" -o /tmp/devkeys/kernel.keyblock
+          curl -fsSL "https://raw.githubusercontent.com/chromium/chromiumos-platform-vboot/main/tests/devkeys/kernel_data_key.vbprivk" -o /tmp/devkeys/kernel_data_key.vbprivk
+          test -s /tmp/devkeys/kernel.keyblock
+          test -s /tmp/devkeys/kernel_data_key.vbprivk
+
+      - name: Pack and sign kernel partition (.kpart)
+        run: |
+          mkdir -p /tmp/out
+          futility vbutil_kernel --pack /tmp/out/test-kernel.kpart \
+            --keyblock /tmp/devkeys/kernel.keyblock \
+            --signprivate /tmp/devkeys/kernel_data_key.vbprivk \
+            --version "${{ inputs.version }}" \
+            --config "${{ inputs.cmdline_path }}" \
+            --bootloader "${{ inputs.cmdline_path }}" \
+            --vmlinuz "${{ inputs.itb_path }}" \
+            --arch arm
+
+          futility verify /tmp/out/test-kernel.kpart
+          echo "=== Kernel cmdline ==="
+          futility dump_kernel_config /tmp/out/test-kernel.kpart
+
+      - name: Enforce 32 MiB partition limit (sdb1)
+        run: |
+          MAX_BYTES=$((32 * 1024 * 1024))
+          ACTUAL_BYTES=$(stat -c%s /tmp/out/test-kernel.kpart)
+          echo "test-kernel.kpart size: ${ACTUAL_BYTES} bytes (max allowed: ${MAX_BYTES} bytes)"
+          ls -lh /tmp/out/test-kernel.kpart
+
+          if [ "$ACTUAL_BYTES" -gt "$MAX_BYTES" ]; then
+            echo "::error::test-kernel.kpart (${ACTUAL_BYTES} bytes) exceeds 32 MiB partition size (${MAX_BYTES} bytes)"
+            exit 1
+          fi
+
+      - name: Upload signed kpart artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: quigon-test-kernel-kpart
+          path: /tmp/out/test-kernel.kpart
+          if-no-files-found: error
