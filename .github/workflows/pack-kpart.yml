@@ -33,62 +33,40 @@ jobs:
 
       - name: Inspect and repack FIT with compression = "none"
         run: |
-          mkdir -p /tmp/fit /tmp/out
-          SRC="${{ inputs.source_itb }}"
-          test -s "$SRC"
+          mkdir -p /tmp/devkeys /tmp/out
 
-          dumpimage -l "$SRC"
+# 1. Сначала проверяем, не положил ли пакет devkeys в стандартный каталог
+if [ -s /usr/share/vboot/devkeys/kernel.keyblock ] && [ -s /usr/share/vboot/devkeys/kernel_data_key.vbprivk ]; then
+  cp /usr/share/vboot/devkeys/kernel.keyblock /tmp/devkeys/
+  cp /usr/share/vboot/devkeys/kernel_data_key.vbprivk /tmp/devkeys/
+else
+  # 2. Клонируем shallow-копию репозитория vboot и ищем файлы ключей автоматически
+  git clone --depth 1 https://github.com/chromium/chromiumos-platform-vboot.git /tmp/vboot-src
+  KB_SRC=$(find /tmp/vboot-src -name "kernel.keyblock" -type f | head -n 1)
+  PRIV_SRC=$(find /tmp/vboot-src -name "kernel_data_key.vbprivk" -type f | head -n 1)
 
-          # Извлекаем первый subimage (ядро) и второй subimage (DTB)
-          dumpimage -T flat_dt -p 0 -o /tmp/fit/kernel.raw "$SRC"
-          dumpimage -T flat_dt -p 1 -o /tmp/fit/quigon.dtb "$SRC"
+  test -n "$KB_SRC" -a -s "$KB_SRC"
+  test -n "$PRIV_SRC" -a -s "$PRIV_SRC"
 
-          # Если kernel.raw сжат lz4, распаковываем; если уже сырой Image — оставляем как есть
-          if file /tmp/fit/kernel.raw | grep -qi "LZ4"; then
-            lz4 -d /tmp/fit/kernel.raw /tmp/fit/Image
-          else
-            cp /tmp/fit/kernel.raw /tmp/fit/Image
-          fi
+  cp "$KB_SRC" /tmp/devkeys/kernel.keyblock
+  cp "$PRIV_SRC" /tmp/devkeys/kernel_data_key.vbprivk
+fi
 
-          cat <<'EOF' > /tmp/fit/quigon-none.its
-          /dts-v1/;
-          / {
-              description = "Uncompressed FIT image for MT8189 Quigon";
-              #address-cells = <1>;
+ls -lh /tmp/devkeys/kernel.keyblock /tmp/devkeys/kernel_data_key.vbprivk
 
-              images {
-                  kernel-1 {
-                      description = "Linux kernel";
-                      data = /incbin/("/tmp/fit/Image");
-                      type = "kernel";
-                      arch = "arm64";
-                      os = "linux";
-                      compression = "none";
-                      load = <0x40080000>;
-                      entry = <0x40080000>;
-                  };
-                  fdt-1 {
-                      description = "Flattened Device Tree blob";
-                      data = /incbin/("/tmp/fit/quigon.dtb");
-                      type = "flat_dt";
-                      arch = "arm64";
-                      compression = "none";
-                  };
-              };
+printf '%s\n' "console=tty1 loglevel=7 init=/sbin/init root=PARTUUID=82b4988e-fbf7-c84c-a410-0d4df29b37b1 rootwait rw noinitrd net.ifnames=0 lsm=capability,landlock,yama,bpf cpuidle.governor=teo irqchip.gicv3_pseudo_nmi=1" > /tmp/fit/cmdline.txt
 
-              configurations {
-                  default = "conf-1";
-                  conf-1 {
-                      description = "MT8189 Quigon";
-                      kernel = "kernel-1";
-                      fdt = "fdt-1";
-                  };
-              };
-          };
-          EOF
+futility vbutil_kernel --pack /tmp/out/test-kernel.kpart \
+  --keyblock /tmp/devkeys/kernel.keyblock \
+  --signprivate /tmp/devkeys/kernel_data_key.vbprivk \
+  --version 1 \
+  --config /tmp/fit/cmdline.txt \
+  --bootloader /tmp/fit/cmdline.txt \
+  --vmlinuz /tmp/fit/quigon-none.itb \
+  --arch arm
 
-          mkimage -f /tmp/fit/quigon-none.its /tmp/fit/quigon-none.itb
-          dumpimage -l /tmp/fit/quigon-none.itb
+futility verify /tmp/out/test-kernel.kpart
+futility dump_kernel_config /tmp/out/test-kernel.kpart
 
       - name: Fetch vboot devkeys and sign kpart
         run: |
