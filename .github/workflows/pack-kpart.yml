@@ -1,49 +1,126 @@
-name: Pack ChromeOS Kernel Partition
+name: Repack Uncompressed FIT and Sign Quigon Kpart
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - 'boot-assets/quigon.itb'
-      - 'boot-assets/cmdline.txt'
-      - '.github/workflows/pack-kpart.yml'
+    inputs:
+      source_itb:
+        description: "Source FIT image path in repo"
+        required: true
+        default: "boot-assets/quigon.itb"
+      cmdline:
+        description: "Kernel command line"
+        required: true
+        default: "console=tty1 loglevel=7 init=/sbin/init root=PARTUUID=82b4988e-fbf7-c84c-a410-0d4df29b37b1 rootwait rw noinitrd net.ifnames=0 lsm=capability,landlock,yama,bpf cpuidle.governor=teo irqchip.gicv3_pseudo_nmi=1"
 
 jobs:
-  pack-kpart:
+  repack-and-sign:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install vboot tools
+      - name: Install tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y vboot-utils
+          sudo apt-get install -y --no-install-recommends \
+            u-boot-tools \
+            device-tree-compiler \
+            vboot-kernel-utils \
+            lz4 \
+            curl \
+            ca-certificates
 
-      - name: Verify input files and devkeys
+      - name: Inspect and repack FIT with compression = "none"
         run: |
-          ls -lh boot-assets/quigon.itb boot-assets/cmdline.txt
-          ls -la /usr/share/vboot/devkeys/kernel.keyblock /usr/share/vboot/devkeys/kernel_data_key.vbprivk
+          mkdir -p /tmp/fit /tmp/out
+          SRC="${{ inputs.source_itb }}"
+          test -s "$SRC"
 
-      - name: Pack and verify kernel partition (.kpart)
+          dumpimage -l "$SRC"
+
+          # Извлекаем первый subimage (ядро) и второй subimage (DTB)
+          dumpimage -T flat_dt -p 0 -o /tmp/fit/kernel.raw "$SRC"
+          dumpimage -T flat_dt -p 1 -o /tmp/fit/quigon.dtb "$SRC"
+
+          # Если kernel.raw сжат lz4, распаковываем; если уже сырой Image — оставляем как есть
+          if file /tmp/fit/kernel.raw | grep -qi "LZ4"; then
+            lz4 -d /tmp/fit/kernel.raw /tmp/fit/Image
+          else
+            cp /tmp/fit/kernel.raw /tmp/fit/Image
+          fi
+
+          cat <<'EOF' > /tmp/fit/quigon-none.its
+          /dts-v1/;
+          / {
+              description = "Uncompressed FIT image for MT8189 Quigon";
+              #address-cells = <1>;
+
+              images {
+                  kernel-1 {
+                      description = "Linux kernel";
+                      data = /incbin/("/tmp/fit/Image");
+                      type = "kernel";
+                      arch = "arm64";
+                      os = "linux";
+                      compression = "none";
+                      load = <0x40080000>;
+                      entry = <0x40080000>;
+                  };
+                  fdt-1 {
+                      description = "Flattened Device Tree blob";
+                      data = /incbin/("/tmp/fit/quigon.dtb");
+                      type = "flat_dt";
+                      arch = "arm64";
+                      compression = "none";
+                  };
+              };
+
+              configurations {
+                  default = "conf-1";
+                  conf-1 {
+                      description = "MT8189 Quigon";
+                      kernel = "kernel-1";
+                      fdt = "fdt-1";
+                  };
+              };
+          };
+          EOF
+
+          mkimage -f /tmp/fit/quigon-none.its /tmp/fit/quigon-none.itb
+          dumpimage -l /tmp/fit/quigon-none.itb
+
+      - name: Fetch vboot devkeys and sign kpart
         run: |
-          futility vbutil_kernel --pack new-kernel.kpart \
-            --keyblock /usr/share/vboot/devkeys/kernel.keyblock \
-            --signprivate /usr/share/vboot/devkeys/kernel_data_key.vbprivk \
+          mkdir -p /tmp/devkeys
+          curl -fsSL "https://raw.githubusercontent.com/chromium/chromiumos-platform-vboot/main/tests/devkeys/kernel.keyblock" -o /tmp/devkeys/kernel.keyblock
+          curl -fsSL "https://raw.githubusercontent.com/chromium/chromiumos-platform-vboot/main/tests/devkeys/kernel_data_key.vbprivk" -o /tmp/devkeys/kernel_data_key.vbprivk
+
+          printf '%s\n' "${{ inputs.cmdline }}" > /tmp/fit/cmdline.txt
+
+          futility vbutil_kernel --pack /tmp/out/test-kernel.kpart \
+            --keyblock /tmp/devkeys/kernel.keyblock \
+            --signprivate /tmp/devkeys/kernel_data_key.vbprivk \
             --version 1 \
-            --vmlinuz boot-assets/quigon.itb \
-            --bootloader boot-assets/cmdline.txt \
-            --config boot-assets/cmdline.txt \
+            --config /tmp/fit/cmdline.txt \
+            --bootloader /tmp/fit/cmdline.txt \
+            --vmlinuz /tmp/fit/quigon-none.itb \
             --arch arm
 
-          vbutil_kernel --verify new-kernel.kpart
-          ls -lh new-kernel.kpart
-          sha256sum new-kernel.kpart > new-kernel.kpart.sha256
+          futility verify /tmp/out/test-kernel.kpart
+          futility dump_kernel_config /tmp/out/test-kernel.kpart
 
-      - name: Upload .kpart artifact
+      - name: Check 32 MiB partition limit (sdb1)
+        run: |
+          MAX_BYTES=$((32 * 1024 * 1024))
+          ACTUAL_BYTES=$(stat -c%s /tmp/out/test-kernel.kpart)
+          echo "test-kernel.kpart size: ${ACTUAL_BYTES} bytes (limit: ${MAX_BYTES})"
+          ls -lh /tmp/out/test-kernel.kpart
+          [ "$ACTUAL_BYTES" -le "$MAX_BYTES" ]
+
+      - name: Upload signed kpart artifact
         uses: actions/upload-artifact@v4
         with:
-          name: quigon-kernel-kpart
-          path: |
-            new-kernel.kpart
-            new-kernel.kpart.sha256
+          name: quigon-test-kernel-kpart
+          path: /tmp/out/test-kernel.kpart
+          if-no-files-found: error
