@@ -1,30 +1,33 @@
-name: Repack Uncompressed FIT and Sign Quigon Kpart
+
+name: Build and Sign Quigon Kpart
 
 on:
   workflow_dispatch:
     inputs:
       source_itb:
-        description: "Source FIT image path in repo"
+        description: "Source FIT image in repository"
         required: true
         default: "boot-assets/quigon.itb"
+        type: string
       cmdline:
-        description: "Kernel command line"
+        description: "Linux kernel command line (must contain your real root PARTUUID)"
         required: true
-        default: "console=tty1 loglevel=7 init=/sbin/init root=PARTUUID=82b4988e-fbf7-c84c-a410-0d4df29b37b1 rootwait rw noinitrd net.ifnames=0 lsm=capability,landlock,yama,bpf cpuidle.governor=teo irqchip.gicv3_pseudo_nmi=1"
+        type: string
       version:
-        description: "vboot kernel version"
+        description: "ChromeOS vboot kernel version"
         required: true
         default: "1"
+        type: string
 
 jobs:
-  repack-and-sign:
+  pack-kpart:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install build and signing tools
+      - name: Install tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -32,50 +35,74 @@ jobs:
             device-tree-compiler \
             vboot-kernel-utils \
             lz4 \
-            file \
             git \
             ca-certificates
 
-      - name: Inspect and repack FIT with compression = "none"
+      - name: Extract and validate FIT components
+        env:
+          SRC: ${{ inputs.source_itb }}
         run: |
+          set -euo pipefail
+
           mkdir -p /tmp/fit /tmp/out
-          SRC="${{ inputs.source_itb }}"
           test -s "$SRC"
 
-          echo "=== Source FIT layout ==="
+          echo "=== Original FIT ==="
           dumpimage -l "$SRC"
 
-          # Извлекаем первый subimage (ядро) и второй subimage (DTB)
-          dumpimage -T flat_dt -p 0 -o /tmp/fit/kernel.raw "$SRC"
-          dumpimage -T flat_dt -p 1 -o /tmp/fit/quigon.dtb "$SRC"
+          # Extract kernel and DTB payloads.
+          dumpimage -T flat_dt -p 0 -o /tmp/fit/kernel.lz4 "$SRC"
+          dumpimage -T flat_dt -p 1 -o /tmp/fit/dtb.payload "$SRC"
 
-          # Если ядро сжато LZ4 — распаковываем, иначе оставляем как есть
-          if file /tmp/fit/kernel.raw | grep -qi "LZ4"; then
-            lz4 -d /tmp/fit/kernel.raw /tmp/fit/Image
+          test -s /tmp/fit/kernel.lz4
+          test -s /tmp/fit/dtb.payload
+
+          # The original Quigon kernel payload must be valid LZ4.
+          lz4 -t /tmp/fit/kernel.lz4
+
+          # DTB may be LZ4-compressed in the source FIT.
+          if lz4 -t /tmp/fit/dtb.payload >/dev/null 2>&1; then
+            echo "DTB is LZ4-compressed; decompressing."
+            lz4 -d -f /tmp/fit/dtb.payload /tmp/fit/quigon.dtb
           else
-            cp /tmp/fit/kernel.raw /tmp/fit/Image
+            echo "DTB is already uncompressed."
+            cp /tmp/fit/dtb.payload /tmp/fit/quigon.dtb
           fi
 
-          cat <<'EOF' > /tmp/fit/quigon-none.its
+          # Verify that we have a real Device Tree.
+          fdtget -t s /tmp/fit/quigon.dtb / compatible
+          fdtget -t s /tmp/fit/quigon.dtb / model
+
+          echo "=== Component sizes ==="
+          ls -lh /tmp/fit/kernel.lz4 /tmp/fit/quigon.dtb
+
+      - name: Create Quigon FIT
+        run: |
+          set -euo pipefail
+
+          cd /tmp/fit
+
+          cat > image.its <<'ITS'
           /dts-v1/;
           / {
-              description = "Uncompressed FIT image for MT8189 Quigon";
+              description = "Quigon mainline kernel FIT";
               #address-cells = <1>;
 
               images {
-                  kernel-1 {
-                      description = "Linux kernel";
-                      data = /incbin/("/tmp/fit/Image");
-                      type = "kernel";
+                  kernel {
+                      description = "Linux ARM64 kernel";
+                      data = /incbin/("kernel.lz4");
+                      type = "kernel_noload";
                       arch = "arm64";
                       os = "linux";
-                      compression = "none";
-                      load = <0x40080000>;
-                      entry = <0x40080000>;
+                      compression = "lz4";
+                      load = <0>;
+                      entry = <0>;
                   };
+
                   fdt-1 {
-                      description = "Flattened Device Tree blob";
-                      data = /incbin/("/tmp/fit/quigon.dtb");
+                      description = "mt8189-quigon.dtb";
+                      data = /incbin/("quigon.dtb");
                       type = "flat_dt";
                       arch = "arm64";
                       compression = "none";
@@ -84,68 +111,133 @@ jobs:
 
               configurations {
                   default = "conf-1";
+
                   conf-1 {
-                      description = "MT8189 Quigon";
-                      kernel = "kernel-1";
+                      compatible =
+                          "google,obiwan-rev3-sku196620",
+                          "google,obiwan-sku196620",
+                          "google,obiwan";
+                      description = "Quigon MT8189";
+                      kernel = "kernel";
                       fdt = "fdt-1";
                   };
               };
           };
-          EOF
+          ITS
 
-          mkimage -f /tmp/fit/quigon-none.its /tmp/fit/quigon-none.itb
-          echo "=== Repacked FIT layout ==="
-          dumpimage -l /tmp/fit/quigon-none.itb
+          dtc -q -I dts -O dtb -o quigon-none.itb image.its
 
-      - name: Locate vboot devkeys and pack signed kpart
+          echo "=== Repacked FIT ==="
+          dumpimage -l quigon-none.itb
+
+          test -s quigon-none.itb
+
+      - name: Validate command line
+        env:
+          CMDLINE: ${{ inputs.cmdline }}
         run: |
-          mkdir -p /tmp/devkeys /tmp/out
+          set -euo pipefail
 
-          if [ -s /usr/share/vboot/devkeys/kernel.keyblock ] && [ -s /usr/share/vboot/devkeys/kernel_data_key.vbprivk ]; then
+          if [[ "$CMDLINE" != *"root=PARTUUID="* ]]; then
+            echo "::error::cmdline must contain root=PARTUUID=..."
+            exit 1
+          fi
+
+          if [[ "$CMDLINE" == *"REPLACE"* ]]; then
+            echo "::error::Replace placeholder PARTUUID before building."
+            exit 1
+          fi
+
+          printf '%s\n' "$CMDLINE" > /tmp/fit/cmdline.txt
+          echo "Kernel command line:"
+          cat /tmp/fit/cmdline.txt
+
+      - name: Locate vboot devkeys
+        run: |
+          set -euo pipefail
+
+          mkdir -p /tmp/devkeys
+
+          if [ -s /usr/share/vboot/devkeys/kernel.keyblock ] && \
+             [ -s /usr/share/vboot/devkeys/kernel_data_key.vbprivk ]; then
+
             cp /usr/share/vboot/devkeys/kernel.keyblock /tmp/devkeys/
             cp /usr/share/vboot/devkeys/kernel_data_key.vbprivk /tmp/devkeys/
-          else
-            git clone --depth 1 https://github.com/chromium/chromiumos-platform-vboot.git /tmp/vboot-src
-            KB_SRC=$(find /tmp/vboot-src -name "kernel.keyblock" -type f | head -n 1)
-            PRIV_SRC=$(find /tmp/vboot-src -name "kernel_data_key.vbprivk" -type f | head -n 1)
 
-            test -n "$KB_SRC" -a -s "$KB_SRC"
-            test -n "$PRIV_SRC" -a -s "$PRIV_SRC"
+          else
+            git clone --depth 1 \
+              https://github.com/chromium/chromiumos-platform-vboot.git \
+              /tmp/vboot-src
+
+            KB_SRC=$(find /tmp/vboot-src -name kernel.keyblock -type f | head -n 1)
+            PRIV_SRC=$(find /tmp/vboot-src -name kernel_data_key.vbprivk -type f | head -n 1)
+
+            test -s "$KB_SRC"
+            test -s "$PRIV_SRC"
 
             cp "$KB_SRC" /tmp/devkeys/kernel.keyblock
             cp "$PRIV_SRC" /tmp/devkeys/kernel_data_key.vbprivk
           fi
 
-          ls -lh /tmp/devkeys/kernel.keyblock /tmp/devkeys/kernel_data_key.vbprivk
+          ls -lh /tmp/devkeys/
 
-          printf '%s\n' "${{ inputs.cmdline }}" > /tmp/fit/cmdline.txt
+      - name: Pack ChromeOS kernel partition
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+
+          # futility requires a non-empty bootloader stub.
+          # The ARM FIT boot path uses the FIT payload itself.
+          printf '%s\n' "not a real bootloader" > /tmp/fit/bootloader.stub
 
           futility vbutil_kernel --pack /tmp/out/test-kernel.kpart \
             --keyblock /tmp/devkeys/kernel.keyblock \
             --signprivate /tmp/devkeys/kernel_data_key.vbprivk \
-            --version "${{ inputs.version }}" \
+            --version "$VERSION" \
             --config /tmp/fit/cmdline.txt \
-            --bootloader /tmp/fit/cmdline.txt \
+            --bootloader /tmp/fit/bootloader.stub \
             --vmlinuz /tmp/fit/quigon-none.itb \
             --arch arm
 
-          futility verify /tmp/out/test-kernel.kpart
-          echo "=== Packed kernel cmdline ==="
-          futility dump_kernel_config /tmp/out/test-kernel.kpart
+          test -s /tmp/out/test-kernel.kpart
 
-      - name: Enforce 32 MiB partition limit (sdb1)
-        run: |
-          MAX_BYTES=$((32 * 1024 * 1024))
-          ACTUAL_BYTES=$(stat -c%s /tmp/out/test-kernel.kpart)
-          echo "test-kernel.kpart size: ${ACTUAL_BYTES} bytes (limit: ${MAX_BYTES} bytes)"
+          echo "=== Kpart size ==="
           ls -lh /tmp/out/test-kernel.kpart
 
+      - name: Validate packed payload and command line
+        run: |
+          set -euo pipefail
+
+          # Extract the FIT back out of the signed kpart.
+          futility vbutil_kernel \
+            --get-vmlinuz /tmp/out/test-kernel.kpart \
+            --vmlinuz-out /tmp/out/extracted.fit
+
+          # Ensure the FIT payload was not changed during packing.
+          cmp /tmp/fit/quigon-none.itb /tmp/out/extracted.fit
+
+          echo "FIT round-trip: OK"
+
+          echo "=== Packed kernel command line ==="
+          futility dump_kernel_config /tmp/out/test-kernel.kpart
+
+      - name: Enforce 32 MiB kernel partition limit
+        run: |
+          set -euo pipefail
+
+          MAX_BYTES=$((32 * 1024 * 1024))
+          ACTUAL_BYTES=$(stat -c%s /tmp/out/test-kernel.kpart)
+
+          echo "Kpart: ${ACTUAL_BYTES} bytes"
+          echo "Limit: ${MAX_BYTES} bytes"
+
           if [ "$ACTUAL_BYTES" -gt "$MAX_BYTES" ]; then
-            echo "::error::test-kernel.kpart (${ACTUAL_BYTES} bytes) exceeds 32 MiB partition size (${MAX_BYTES} bytes)"
+            echo "::error::Kpart exceeds 32 MiB."
             exit 1
           fi
 
-      - name: Upload signed kpart artifact
+      - name: Upload signed kpart
         uses: actions/upload-artifact@v4
         with:
           name: quigon-test-kernel-kpart
