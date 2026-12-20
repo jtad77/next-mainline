@@ -1,0 +1,361 @@
+name: Quigon mainline USB stage-1 (two-pass)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      KERNEL_REPO: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git
+      KERNEL_REF: next-20261204
+      EXPECTED_KERNEL_COMMIT: 29beb21c21ada7207692b2d69fc58dcd15dab6e9
+      CROSS_COMPILE: aarch64-linux-gnu-
+      ALPINE_VERSION: 3.23.8
+
+    steps:
+      - name: Checkout this build repository
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev libncurses-dev dwarves \
+            make gcc gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            device-tree-compiler u-boot-tools lz4 xz-utils zstd cpio kmod \
+            rsync tar curl ca-certificates python3
+
+      - name: Fetch pinned linux-next source
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch "$KERNEL_REF" "$KERNEL_REPO" "$RUNNER_TEMP/linux-src"
+          actual=$(git -C "$RUNNER_TEMP/linux-src" rev-parse HEAD)
+          echo "linux-next $KERNEL_REF: $actual"
+          test "$actual" = "$EXPECTED_KERNEL_COMMIT"
+
+      - name: Apply the same three kernel patches as the previous workflow
+        run: |
+          set -euo pipefail
+          PATCH_DIR="$GITHUB_WORKSPACE/repo/patches"
+          cd "$RUNNER_TEMP/linux-src"
+          for name in \
+            mainline-mt8189-gpu.patch \
+            mainline-mt8189-smi-bus-sel.patch \
+            mainline-mtk-crtc-route-priv.patch
+          do
+            test -s "$PATCH_DIR/$name"
+            echo "=== $name ==="
+            git apply --check "$PATCH_DIR/$name"
+            git apply "$PATCH_DIR/$name"
+          done
+          git diff --stat
+
+      - name: Copy Quigon DTS sources and register all four variants
+        run: |
+          set -euo pipefail
+          DTS_SRC="$GITHUB_WORKSPACE/repo/quigon-dts"
+          DTS_DST="$RUNNER_TEMP/linux-src/arch/arm64/boot/dts/mediatek"
+          test -s "$DTS_SRC/mt8189-quigon.dts"
+          test -s "$DTS_SRC/mt8189-quigon-nopcie.dts"
+          test -s "$DTS_SRC/mt8189-quigon-disp.dts"
+          test -s "$DTS_SRC/mt8189-quigon-all.dts"
+          cp -v "$DTS_SRC"/*.dts "$DTS_SRC"/*.dtsi "$DTS_SRC"/*.h "$DTS_DST/"
+          for name in \
+            mt8189-quigon \
+            mt8189-quigon-nopcie \
+            mt8189-quigon-disp \
+            mt8189-quigon-all
+          do
+            grep -Fq "$name.dtb" "$DTS_DST/Makefile" || \
+              printf 'dtb-$(CONFIG_ARCH_MEDIATEK) += %s.dtb\n' "$name" >> "$DTS_DST/Makefile"
+          done
+
+      - name: Prepare ARM64 Alpine initramfs with USB-safe init
+        run: |
+          set -euo pipefail
+          ROOTFS_NAME="alpine-minirootfs-${ALPINE_VERSION}-aarch64.tar.gz"
+          ROOTFS_URL="https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/aarch64"
+          mkdir -p "$RUNNER_TEMP/initramfs"
+          curl -fL "$ROOTFS_URL/$ROOTFS_NAME" -o "$RUNNER_TEMP/$ROOTFS_NAME"
+          curl -fL "$ROOTFS_URL/$ROOTFS_NAME.sha256" -o "$RUNNER_TEMP/$ROOTFS_NAME.sha256"
+          (cd "$RUNNER_TEMP" && sha256sum -c "$ROOTFS_NAME.sha256")
+          tar -xzf "$RUNNER_TEMP/$ROOTFS_NAME" -C "$RUNNER_TEMP/initramfs"
+          test -x "$RUNNER_TEMP/initramfs/bin/busybox"
+          test -e "$RUNNER_TEMP/initramfs/bin/sh"
+          install -m 0755 "$GITHUB_WORKSPACE/repo/quigon-dts/init-stage1-usb.sh" \
+            "$RUNNER_TEMP/initramfs/init"
+          mkdir -p \
+            "$RUNNER_TEMP/initramfs/lib/modules" \
+            "$RUNNER_TEMP/initramfs/dev/pts" \
+            "$RUNNER_TEMP/initramfs/sys/kernel/debug" \
+            "$RUNNER_TEMP/initramfs/sys/fs/pstore" \
+            "$RUNNER_TEMP/initramfs/run" \
+            "$RUNNER_TEMP/initramfs/tmp"
+          sh -n "$RUNNER_TEMP/initramfs/init"
+          echo "Initramfs base: Alpine $ALPINE_VERSION aarch64"
+          ls -l "$RUNNER_TEMP/initramfs/init" "$RUNNER_TEMP/initramfs/bin/busybox" "$RUNNER_TEMP/initramfs/bin/sh"
+
+      - name: Configure kernel using repository mainline-config.sh
+        run: |
+          set -euo pipefail
+          chmod 0755 "$GITHUB_WORKSPACE/repo/scripts/mainline-config.sh"
+          "$GITHUB_WORKSPACE/repo/scripts/mainline-config.sh" \
+            "$RUNNER_TEMP/linux-src" \
+            "$RUNNER_TEMP/build" \
+            "$RUNNER_TEMP/initramfs" \
+            CROSS_COMPILE="$CROSS_COMPILE"
+
+          # The workflow runner UID is not root. The embedded initramfs must be root:root.
+          "$RUNNER_TEMP/linux-src/scripts/config" --file "$RUNNER_TEMP/build/.config" \
+            --set-val INITRAMFS_ROOT_UID 0 \
+            --set-val INITRAMFS_ROOT_GID 0 \
+            --set-str LOCALVERSION "-quigon" \
+            -d LOCALVERSION_AUTO
+
+          make -s -C "$RUNNER_TEMP/linux-src" \
+            ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" \
+            O="$RUNNER_TEMP/build" olddefconfig
+
+          CONFIG="$RUNNER_TEMP/build/.config"
+          for setting in \
+            CONFIG_BLK_DEV_INITRD=y \
+            CONFIG_INITRAMFS_COMPRESSION_XZ=y \
+            CONFIG_RD_XZ=y \
+            CONFIG_DRM_PANFROST=y \
+            CONFIG_PSTORE=y \
+            CONFIG_PSTORE_RAM=y \
+            CONFIG_PSTORE_CONSOLE=y \
+            CONFIG_PCIE_MEDIATEK_GEN3=m
+          do
+            grep -Fxq "$setting" "$CONFIG" || { echo "Missing config: $setting"; exit 1; }
+          done
+          grep -Fxq 'CONFIG_INITRAMFS_ROOT_UID=0' "$CONFIG"
+          grep -Fxq 'CONFIG_INITRAMFS_ROOT_GID=0' "$CONFIG"
+          grep '^CONFIG_INITRAMFS_SOURCE=' "$CONFIG"
+          grep '^CONFIG_LOCALVERSION=' "$CONFIG"
+          cp "$CONFIG" "$RUNNER_TEMP/kernel.config"
+
+      - name: First pass - build Image and PCIe module
+        run: |
+          set -euo pipefail
+          make -s -j"$(nproc)" -C "$RUNNER_TEMP/linux-src" \
+            ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" \
+            O="$RUNNER_TEMP/build" Image
+          make -s -j"$(nproc)" -C "$RUNNER_TEMP/linux-src" \
+            ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" \
+            O="$RUNNER_TEMP/build" drivers/pci/controller/pcie-mediatek-gen3.ko
+          MODULE="$RUNNER_TEMP/build/drivers/pci/controller/pcie-mediatek-gen3.ko"
+          test -s "$MODULE"
+          install -m 0644 "$MODULE" "$RUNNER_TEMP/initramfs/lib/modules/pcie-mediatek-gen3.ko"
+          touch "$RUNNER_TEMP/initramfs"
+
+          # Force Kbuild to regenerate the embedded cpio after the module was added.
+          rm -f "$RUNNER_TEMP/build/usr/initramfs_data.o" \
+                "$RUNNER_TEMP/build/usr/initramfs_data.cpio" \
+                "$RUNNER_TEMP/build/usr/initramfs_data.cpio.xz"
+
+      - name: Second pass - embed populated initramfs and build every Quigon DTB
+        run: |
+          set -euo pipefail
+          make -s -j"$(nproc)" -C "$RUNNER_TEMP/linux-src" \
+            ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" \
+            O="$RUNNER_TEMP/build" \
+            Image \
+            mediatek/mt8189-quigon.dtb \
+            mediatek/mt8189-quigon-nopcie.dtb \
+            mediatek/mt8189-quigon-disp.dtb \
+            mediatek/mt8189-quigon-all.dtb
+
+      - name: Verify the embedded initramfs inside the final Image
+        run: |
+          set -euo pipefail
+          IMAGE="$RUNNER_TEMP/build/arch/arm64/boot/Image"
+          python3 - "$IMAGE" <<'PY'
+          import lzma
+          import re
+          import sys
+          from pathlib import Path
+
+          image_path = Path(sys.argv[1])
+          data = image_path.read_bytes()
+          magic = b"\xfd7zXZ\x00"
+
+          def parse_newc(blob):
+              pos = 0
+              entries = {}
+              saw_trailer = False
+              while pos + 110 <= len(blob) and blob[pos:pos + 6] == b"070701":
+                  fields = []
+                  for i in range(13):
+                      field = blob[pos + 6 + i * 8:pos + 14 + i * 8]
+                      try:
+                          fields.append(int(field, 16))
+                      except ValueError:
+                          return None
+                  mode = fields[1]
+                  filesize = fields[6]
+                  namesize = fields[11]
+                  name_start = pos + 110
+                  name_end = name_start + namesize
+                  if namesize < 1 or name_end > len(blob):
+                      return None
+                  name = blob[name_start:name_end].split(b"\0", 1)[0].decode("utf-8", "replace")
+                  data_start = (name_end + 3) & ~3
+                  data_end = data_start + filesize
+                  if data_end > len(blob):
+                      return None
+                  clean_name = name[2:] if name.startswith("./") else name
+                  entries[clean_name] = mode
+                  pos = (data_end + 3) & ~3
+                  if name == "TRAILER!!!":
+                      saw_trailer = True
+                      break
+              return entries if saw_trailer else None
+
+          found = None
+          for match in re.finditer(re.escape(magic), data):
+              dec = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
+              try:
+                  payload = dec.decompress(data[match.start():])
+              except lzma.LZMAError:
+                  continue
+              if not dec.eof:
+                  continue
+              entries = parse_newc(payload)
+              if entries is not None:
+                  found = (match.start(), len(payload), entries)
+                  break
+
+          if found is None:
+              raise SystemExit("ERROR: no complete XZ-compressed newc initramfs found inside Image")
+
+          offset, size, entries = found
+          print(f"Embedded initramfs: XZ offset={offset}, cpio bytes={size}, entries={len(entries)}")
+          required = ["init", "bin/busybox", "lib/modules/pcie-mediatek-gen3.ko"]
+          missing = [name for name in required if name not in entries]
+          if missing:
+              raise SystemExit("ERROR: missing embedded initramfs entries: " + ", ".join(missing))
+          if not entries["init"] & 0o111:
+              raise SystemExit("ERROR: embedded /init is not executable")
+          print("Verified embedded entries:")
+          for name in required:
+              print(f"  {name}: mode={entries[name]:o}")
+          PY
+
+      - name: Build remaining modules and stage artifacts
+        run: |
+          set -euo pipefail
+          KERNEL_SRC="$RUNNER_TEMP/linux-src"
+          BUILD="$RUNNER_TEMP/build"
+          OUT="$RUNNER_TEMP/quigon-mainline-usb-stage1"
+          BOOT="$BUILD/arch/arm64/boot"
+          DTS="$BOOT/dts/mediatek"
+          mkdir -p "$OUT/modules-root"
+
+          make -s -j"$(nproc)" -C "$KERNEL_SRC" \
+            ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" O="$BUILD" modules
+          make -s -j"$(nproc)" -C "$KERNEL_SRC" \
+            ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" O="$BUILD" \
+            modules_install INSTALL_MOD_PATH="$OUT/modules-root" INSTALL_MOD_STRIP=1
+          rm -rf "$OUT/modules-root/lib/modules/"*/build \
+                 "$OUT/modules-root/lib/modules/"*/source
+
+          cp "$BOOT/Image" "$OUT/Image"
+          cp "$BUILD/.config" "$OUT/kernel.config"
+          cp "$BUILD/System.map" "$OUT/System.map"
+          cp "$BUILD/drivers/pci/controller/pcie-mediatek-gen3.ko" "$OUT/pcie-mediatek-gen3.ko"
+          cp "$GITHUB_WORKSPACE/repo/quigon-dts/init-stage1-usb.sh" "$OUT/init-stage1-usb.sh"
+          cp "$RUNNER_TEMP"/build/arch/arm64/boot/dts/mediatek/mt8189-quigon*.dtb "$OUT/"
+          tar -C "$RUNNER_TEMP/initramfs" -czf "$OUT/initramfs-rootfs.tar.gz" .
+
+          IMAGE_BYTES=$(stat -c %s "$OUT/Image")
+          MAX_IMAGE_BYTES=$((33 * 1024 * 1024))
+          echo "Uncompressed arm64 Image: $IMAGE_BYTES bytes"
+          if [ "$IMAGE_BYTES" -gt "$MAX_IMAGE_BYTES" ]; then
+            echo "ERROR: Image exceeds the author's approximate 33 MiB depthcharge buffer budget"
+            exit 1
+          fi
+
+          lz4 -q -9 -f "$OUT/Image" "$OUT/Image.lz4"
+          for dtb in \
+            mt8189-quigon \
+            mt8189-quigon-nopcie \
+            mt8189-quigon-disp \
+            mt8189-quigon-all
+          do
+            cp "$DTS/$dtb.dtb" "$OUT/$dtb.dtb"
+            cat > "$OUT/$dtb.its" <<ITS
+          /dts-v1/;
+          / {
+            description = "Quigon mainline USB stage1 $dtb ($KERNEL_REF)";
+            #address-cells = <1>;
+            images {
+              kernel {
+                description = "Linux $KERNEL_REF Quigon";
+                data = /incbin/("Image.lz4");
+                type = "kernel_noload";
+                arch = "arm64";
+                os = "linux";
+                compression = "lz4";
+                load = <0>;
+                entry = <0>;
+              };
+              fdt-1 {
+                description = "$dtb.dtb";
+                data = /incbin/("$dtb.dtb");
+                type = "flat_dt";
+                arch = "arm64";
+                compression = "none";
+              };
+            };
+            configurations {
+              default = "conf-1";
+              conf-1 {
+                compatible = "google,obiwan-rev3-sku196620", "google,obiwan-sku196620", "google,obiwan";
+                description = "Quigon USB stage1 $dtb";
+                kernel = "kernel";
+                fdt = "fdt-1";
+              };
+            };
+          };
+          ITS
+            (
+              cd "$OUT"
+              dtc -q -I dts -O dtb -o "$dtb.itb" "$dtb.its"
+              dumpimage -l "$dtb.itb" > "$dtb.fit-info.txt"
+            )
+            cat > "$OUT/cmdline-$dtb.txt" <<CMDLINE
+          loglevel=8 ignore_loglevel panic=5 softlockup_panic=1 hung_task_panic=1 clk_ignore_unused pd_ignore_unused regulator_ignore_unused mtk_wdt.start_timeout=31 watchdog.open_timeout=20 irqchip.gicv3_pseudo_nmi=1 rdinit=/init printk.devkmsg=on quigon.pcie=manual quigon.test=usb-stage1-$dtb
+          CMDLINE
+          done
+
+          {
+            echo "kernel_ref=$KERNEL_REF"
+            echo "kernel_commit=$(git -C "$KERNEL_SRC" rev-parse HEAD)"
+            echo "kernel_version=$(strings "$OUT/Image" | grep -m1 '^Linux version ' || true)"
+            echo "image_bytes=$IMAGE_BYTES"
+            echo "initramfs=Alpine $ALPINE_VERSION aarch64; embedded XZ newc verified"
+            echo "first_test_dtb=mt8189-quigon-nopcie"
+            echo "first_test_cmdline=cmdline-mt8189-quigon-nopcie.txt"
+            echo "first_test_fit=mt8189-quigon-nopcie.itb"
+            echo "patches=mainline-mt8189-gpu.patch,mainline-mt8189-smi-bus-sel.patch,mainline-mtk-crtc-route-priv.patch"
+            echo "storage_policy=no block device is mounted or written by init-stage1-usb.sh"
+          } > "$OUT/manifest.txt"
+          (cd "$OUT" && sha256sum Image Image.lz4 *.dtb *.itb *.txt pcie-mediatek-gen3.ko kernel.config System.map initramfs-rootfs.tar.gz > SHA256SUMS)
+          ls -lh "$OUT"
+
+      - name: Upload complete Quigon USB stage-1 build
+        uses: actions/upload-artifact@v4
+        with:
+          name: quigon-mainline-usb-stage1-${{ github.run_number }}
+          path: ${{ runner.temp }}/quigon-mainline-usb-stage1/
+          if-no-files-found: error
+          compression-level: 0
