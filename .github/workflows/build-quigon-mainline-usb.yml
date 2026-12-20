@@ -41,7 +41,7 @@ jobs:
           echo "linux-next $KERNEL_REF: $actual"
           test "$actual" = "$EXPECTED_KERNEL_COMMIT"
 
-      - name: Apply the same three kernel patches as the previous workflow
+      - name: Apply the four kernel patches as the previous workflow
         run: |
           set -euo pipefail
           PATCH_DIR="$GITHUB_WORKSPACE/repo/patches"
