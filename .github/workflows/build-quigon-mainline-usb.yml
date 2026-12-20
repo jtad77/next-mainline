@@ -48,6 +48,7 @@ jobs:
           cd "$RUNNER_TEMP/linux-src"
           for name in \
             mainline-mt8189-gpu.patch \
+            mainline-mt8189-display.patch \
             mainline-mt8189-smi-bus-sel.patch \
             mainline-mtk-crtc-route-priv.patch
           do
